@@ -1,0 +1,107 @@
+# Fabrication mensuelle des données routières Valhalla de la France
+# (OpenStreetMap via Geofabrik), publiées dans une Release du dépôt.
+# Version de Valhalla alignée sur celle de valhalla-mobile (application).
+name: Données routières France
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 3 * *' # le 3 de chaque mois, 2 h UTC
+
+permissions:
+  contents: write
+
+env:
+  VALHALLA_IMAGE: ghcr.io/valhalla/valhalla:3.9.2
+  PBF_URL: https://download.geofabrik.de/europe/france-latest.osm.pbf
+  PART_MB: 1500
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Libérer de l'espace disque
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo mkdir -p /mnt/work && sudo chown "$USER" /mnt/work
+          df -h / /mnt
+
+      - name: Télécharger l'extrait OpenStreetMap
+        working-directory: /mnt/work
+        run: |
+          curl -fsSL -o france.osm.pbf "$PBF_URL"
+          curl -fsSL "$PBF_URL.md5" | awk '{print $1"  france.osm.pbf"}' | md5sum -c -
+          # Date des données : en-tête HTTP de Geofabrik.
+          curl -fsSI "$PBF_URL" | awk -F': ' 'tolower($1)=="last-modified"{print $2}' | tr -d '\r' > osm_date.txt
+          ls -l france.osm.pbf; cat osm_date.txt
+
+      - name: Fabriquer les tuiles Valhalla
+        working-directory: /mnt/work
+        run: |
+          docker pull "$VALHALLA_IMAGE"
+          docker run --rm -u "$(id -u):$(id -g)" -v /mnt/work:/data -w /data --entrypoint bash "$VALHALLA_IMAGE" -c '
+            set -euo pipefail
+            mkdir -p tiles
+            valhalla_build_config \
+              --mjolnir-tile-dir /data/tiles \
+              --mjolnir-tile-extract /data/valhalla_tiles.tar \
+              --mjolnir-admin /data/admins.sqlite \
+              --mjolnir-timezone /data/timezones.sqlite > valhalla.json
+            valhalla_build_timezones > timezones.sqlite
+            valhalla_build_admins -c valhalla.json france.osm.pbf
+            valhalla_build_tiles -c valhalla.json france.osm.pbf
+            valhalla_build_extract -c valhalla.json -v
+          '
+          rm -rf tiles france.osm.pbf
+          ls -l valhalla_tiles.tar
+          df -h /mnt
+
+      - name: Découper, compresser, manifeste
+        working-directory: /mnt/work
+        run: |
+          mkdir -p out
+          TAR_SIZE=$(stat -c %s valhalla_tiles.tar)
+          TAR_SHA=$(sha256sum valhalla_tiles.tar | cut -d' ' -f1)
+          split -b "${PART_MB}M" -d -a 2 valhalla_tiles.tar out/france.tar.part
+          rm valhalla_tiles.tar
+          for f in out/france.tar.part*; do gzip -6 "$f"; done
+          TAG="france-$(date -u +%Y-%m-%d)"
+          python3 - "$TAG" "$TAR_SIZE" "$TAR_SHA" <<'EOF'
+          import hashlib, json, os, sys, glob
+          tag, size, sha = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+          parts = []
+          for p in sorted(glob.glob('out/france.tar.part*.gz')):
+              h = hashlib.sha256()
+              with open(p, 'rb') as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b''):
+                      h.update(chunk)
+              parts.append({'name': os.path.basename(p), 'size': os.path.getsize(p), 'sha256': h.hexdigest()})
+          manifest = {
+              'format': 1,
+              'region': 'france',
+              'tag': tag,
+              'valhalla': os.environ['VALHALLA_IMAGE'].split(':')[-1],
+              'osmDate': open('osm_date.txt').read().strip(),
+              'builtAt': __import__('datetime').datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+              'tarSize': size,
+              'tarSha256': sha,
+              'parts': parts,
+          }
+          json.dump(manifest, open('out/manifest.json', 'w'), indent=1)
+          print(json.dumps(manifest, indent=1))
+          EOF
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Publier la Release
+        working-directory: /mnt/work
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$TAG" out/* --latest \
+            --title "France — $TAG" \
+            --notes "Tuiles Valhalla $(jq -r .valhalla out/manifest.json) de la France. Données © contributeurs OpenStreetMap ($(jq -r .osmDate out/manifest.json)), licence ODbL."
+          # Deux versions gardées au plus.
+          gh release list --limit 50 --json tagName --jq '.[].tagName' | grep '^france-' | sort -r | tail -n +3 \
+            | xargs -r -I{} gh release delete {} --yes --cleanup-tag
